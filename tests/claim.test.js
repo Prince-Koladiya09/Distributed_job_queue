@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { claimNextJob } from '../packages/worker/src/claim.js';
+import { HEARTBEATS_KEY } from '../packages/shared/src/redisKeys.js';
 
 /**
  * A minimal in-memory fake of the subset of the ioredis API that
@@ -39,6 +40,15 @@ function createFakeRedis() {
       // For tests, behave like a non-blocking lmove (timeout not simulated).
       return this.lmove(src, dst, fromSide, toSide);
     },
+    async eval(_script, keyCount, ...args) {
+      const [src, dst, heartbeatKey, timestamp] = args;
+      const s = getList(src);
+      if (s.length === 0) return null;
+      const val = s.pop();
+      getList(dst).unshift(val);
+      getHash(heartbeatKey).set(val, String(timestamp));
+      return val;
+    },
     async hset(key, field, val) {
       getHash(key).set(field, val);
     },
@@ -77,6 +87,7 @@ describe('claimNextJob priority ordering', () => {
     await claimNextJob(redis, 'worker-1', { blockSeconds: 0 });
     expect(redis._lists.get('queue:high') || []).toEqual([]);
     expect(redis._lists.get('processing:worker-1')).toContain('job-1');
+    expect(await redis.hget(HEARTBEATS_KEY, 'job-1')).toBeTruthy();
   });
 
   it('returns null when every queue is empty', async () => {
