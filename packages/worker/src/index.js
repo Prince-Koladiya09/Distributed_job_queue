@@ -37,11 +37,11 @@ async function deregisterWorker() {
 }
 
 /** One lane of the concurrency pool: claim -> process -> repeat. */
-async function runLane(laneId) {
+async function runLane(laneId, laneRedis) {
   while (!shutdownController.isDraining()) {
     let claimed;
     try {
-      claimed = await claimNextJob(redis, workerId, { blockSeconds: 1 });
+      claimed = await claimNextJob(laneRedis, workerId, { blockSeconds: 1 });
     } catch (err) {
       logger.error({ err, laneId }, 'claimNextJob failed; backing off');
       await sleep(1000);
@@ -51,7 +51,7 @@ async function runLane(laneId) {
 
     inFlight.add(claimed.id);
     try {
-      const outcome = await processJob({ redis, pool, workerId, claimed, config, logger });
+      const outcome = await processJob({ redis: laneRedis, pool, workerId, claimed, config, logger });
       logger.info({ jobId: claimed.id, laneId, outcome: outcome.outcome }, 'Job processed');
     } catch (err) {
       logger.error({ err, jobId: claimed.id, laneId }, 'Unhandled error while processing job');
@@ -69,13 +69,15 @@ async function main() {
   await registerWorker();
   logger.info({ workerId, concurrency: config.concurrency }, 'Worker starting');
 
-  const lanes = Array.from({ length: config.concurrency }, (_, i) => runLane(i));
+  const laneConnections = Array.from({ length: config.concurrency }, () => redis.duplicate());
+  const lanes = laneConnections.map((laneRedis, i) => runLane(i, laneRedis));
 
   async function shutdown(signal) {
     await shutdownController.drain(signal);
     await Promise.allSettled(lanes);
     await deregisterWorker();
     await pool.end();
+    await Promise.allSettled(laneConnections.map((connection) => connection.quit()));
     redis.disconnect();
     logger.info('Worker exited.');
     process.exit(0);
