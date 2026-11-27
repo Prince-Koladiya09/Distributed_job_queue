@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   enqueueJob,
   getJobById,
@@ -27,7 +28,7 @@ const listSchema = {
   querystring: {
     type: 'object',
     properties: {
-      status: { type: 'string', enum: ['queued', 'delayed', 'active', 'completed', 'failed', 'dead'] },
+      status: { type: 'string', enum: ['queued', 'delayed', 'active', 'completed', 'failed', 'dead', 'cancelled'] },
       type: { type: 'string' },
       page: { type: 'integer', minimum: 1, default: 1 },
       pageSize: { type: 'integer', minimum: 1, maximum: 100, default: 25 },
@@ -38,7 +39,8 @@ const listSchema = {
 export default async function jobRoutes(app) {
   // FR-1.1 / FR-1.2 / FR-1.3
   app.post('/jobs', { schema: enqueueSchema }, async (request, reply) => {
-    const { job, deduped } = await enqueueJob(request.body);
+    const idempotencyScope = createHash('sha256').update(request.apiKey).digest('hex');
+    const { job, deduped } = await enqueueJob({ ...request.body, idempotencyScope });
     reply.code(deduped ? 200 : 201).send({
       id: job.id,
       status: job.status,

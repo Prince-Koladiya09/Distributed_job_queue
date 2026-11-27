@@ -8,8 +8,10 @@ DO $$ BEGIN
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
 DO $$ BEGIN
-    CREATE TYPE job_status AS ENUM ('queued', 'delayed', 'active', 'completed', 'failed', 'dead');
+    CREATE TYPE job_status AS ENUM ('queued', 'delayed', 'active', 'completed', 'failed', 'dead', 'cancelled');
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+ALTER TYPE job_status ADD VALUE IF NOT EXISTS 'cancelled';
 
 -- 6.1 jobs
 CREATE TABLE IF NOT EXISTS jobs (
@@ -21,6 +23,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     attempt          INT NOT NULL DEFAULT 0,
     max_retries      INT NOT NULL DEFAULT 3,
     idempotency_key  VARCHAR(255),
+    idempotency_scope VARCHAR(64) NOT NULL DEFAULT 'legacy',
     scheduled_for    TIMESTAMPTZ,
     created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -28,6 +31,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     error            TEXT,
     worker_id        VARCHAR(255)
 );
+
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS idempotency_scope VARCHAR(64) NOT NULL DEFAULT 'legacy';
 
 -- 6.2 job_events (audit log)
 CREATE TABLE IF NOT EXISTS job_events (
@@ -56,8 +61,9 @@ CREATE TABLE IF NOT EXISTS scheduled_jobs (
 CREATE INDEX IF NOT EXISTS idx_jobs_status_priority_created
     ON jobs (status, priority, created_at);
 
-CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_idempotency_key
-    ON jobs (idempotency_key) WHERE idempotency_key IS NOT NULL;
+DROP INDEX IF EXISTS idx_jobs_idempotency_key;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_idempotency_scope_key
+    ON jobs (idempotency_scope, idempotency_key) WHERE idempotency_key IS NOT NULL;
 
 CREATE INDEX IF NOT EXISTS idx_job_events_job_created
     ON job_events (job_id, created_at);

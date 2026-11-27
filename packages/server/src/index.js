@@ -1,6 +1,6 @@
 import { buildApp } from './app.js';
 import { config } from './config.js';
-import { promoteDueDelayedJobs } from './lib/queue.js';
+import { promoteDueDelayedJobs, reconcileLiveJobs } from './lib/queue.js';
 import { pool } from './db.js';
 import { redis, redisSub } from './redis.js';
 
@@ -14,6 +14,9 @@ async function main() {
   const promoterInterval = setInterval(() => {
     promoteDueDelayedJobs().catch((err) => app.log.error({ err }, 'promoteDueDelayedJobs failed'));
   }, 1000);
+  const reconcilerInterval = setInterval(() => {
+    reconcileLiveJobs().catch((err) => app.log.error({ err }, 'reconcileLiveJobs failed'));
+  }, 10000);
 
   await app.listen({ port: config.port, host: config.host });
   app.log.info(`API server listening on ${config.host}:${config.port}`);
@@ -21,6 +24,7 @@ async function main() {
   async function shutdown(signal) {
     app.log.info(`Received ${signal}, shutting down gracefully...`);
     clearInterval(promoterInterval);
+    clearInterval(reconcilerInterval);
     try {
       await app.close();
       await pool.end();

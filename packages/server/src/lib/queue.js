@@ -4,7 +4,8 @@ import {
   DELAYED_KEY,
   JOB_DATA_KEY,
   EVENTS_CHANNEL,
-  idempotencyKey as idemKey,
+  WORKERS_SET_KEY,
+  processingKey,
 } from '@jobqueue/shared';
 import { redis } from '../redis.js';
 import { pool } from '../db.js';
@@ -27,19 +28,9 @@ export async function enqueueJob({
   delay = 0,
   maxRetries,
   idempotencyKey,
+  idempotencyScope = 'default',
 }) {
   maxRetries = maxRetries ?? config.maxRetriesDefault;
-
-  // FR-1.3: idempotency dedup within TTL window.
-  if (idempotencyKey) {
-    const existingId = await redis.get(idemKey(idempotencyKey));
-    if (existingId) {
-      const existing = await getJobById(existingId);
-      if (existing) {
-        return { job: existing, deduped: true };
-      }
-    }
-  }
 
   const id = uuidv4();
   const now = new Date();
@@ -48,18 +39,23 @@ export async function enqueueJob({
 
   const { rows } = await pool.query(
     `INSERT INTO jobs (id, type, payload, priority, status, attempt, max_retries,
-                        idempotency_key, scheduled_for, created_at, updated_at)
-     VALUES ($1,$2,$3,$4,$5,0,$6,$7,$8,$9,$9)
+                        idempotency_key, idempotency_scope, scheduled_for, created_at, updated_at)
+     VALUES ($1,$2,$3,$4,$5,0,$6,$7,$8,$9,$10,$10)
+     ON CONFLICT (idempotency_scope, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
      RETURNING *`,
-    [id, type, payload, priority, status, maxRetries, idempotencyKey || null, scheduledFor, now]
+    [id, type, payload, priority, status, maxRetries, idempotencyKey || null, idempotencyScope, scheduledFor, now]
   );
+  if (rows.length === 0) {
+    const existing = await pool.query(
+      'SELECT * FROM jobs WHERE idempotency_scope = $1 AND idempotency_key = $2',
+      [idempotencyScope, idempotencyKey]
+    );
+    if (existing.rows[0]) return { job: existing.rows[0], deduped: true };
+    throw new Error('Idempotency conflict occurred but the existing job could not be read');
+  }
   const job = rows[0];
 
   await logEvent(id, status, 'Job created');
-
-  if (idempotencyKey) {
-    await redis.set(idemKey(idempotencyKey), id, 'EX', config.idempotencyTtlSeconds);
-  }
 
   const envelope = toEnvelope(job);
   await redis.hset(JOB_DATA_KEY, id, JSON.stringify(envelope));
@@ -139,11 +135,18 @@ export async function retryJob(id) {
   }
 
   const { rows } = await pool.query(
-    `UPDATE jobs SET status = 'queued', error = NULL, worker_id = NULL
-     WHERE id = $1 RETURNING *`,
+    `UPDATE jobs SET status = 'queued', attempt = 0, error = NULL, worker_id = NULL,
+                     completed_at = NULL, scheduled_for = NULL
+     WHERE id = $1 AND status IN ('dead','failed') RETURNING *`,
     [id]
   );
   const updated = rows[0];
+  if (!updated) {
+    const current = await getJobById(id);
+    const err = new Error(`Job ${id} is not in a retryable state (status=${current?.status || 'missing'})`);
+    err.code = 'INVALID_STATE';
+    throw err;
+  }
   await logEvent(id, 'queued', 'Manually re-queued by operator');
 
   const envelope = toEnvelope(updated);
@@ -164,16 +167,22 @@ export async function cancelJob(id) {
     throw err;
   }
 
+  const { rows } = await pool.query(
+    `UPDATE jobs SET status = 'cancelled', error = 'Cancelled by operator'
+     WHERE id = $1 AND status IN ('queued','delayed') RETURNING *`,
+    [id]
+  );
+  if (!rows[0]) {
+    const current = await getJobById(id);
+    const err = new Error(`Job ${id} cannot be cancelled from status=${current?.status || 'missing'}`);
+    err.code = 'INVALID_STATE';
+    throw err;
+  }
   await redis.lrem(queueKey(job.priority), 0, id);
   await redis.zrem(DELAYED_KEY, id);
   await redis.hdel(JOB_DATA_KEY, id);
-
-  const { rows } = await pool.query(
-    `UPDATE jobs SET status = 'failed', error = 'Cancelled by operator' WHERE id = $1 RETURNING *`,
-    [id]
-  );
-  await logEvent(id, 'failed', 'Cancelled by operator');
-  await publishEvent({ jobId: id, status: 'failed', message: 'Cancelled by operator' });
+  await logEvent(id, 'cancelled', 'Cancelled by operator');
+  await publishEvent({ jobId: id, status: 'cancelled', message: 'Cancelled by operator' });
   return rows[0];
 }
 
@@ -189,30 +198,85 @@ export async function publishEvent(event) {
 }
 
 /**
- * FR-2.2 promotion: move delayed jobs whose scheduled_for time has
- * passed from the ZSET into their priority list. Safe to call
- * concurrently -- ZRANGEBYSCORE + ZREM per id is idempotent (a second
- * caller's ZREM on an already-removed member is a no-op), so at worst
- * two callers both find a job in the read step but only one succeeds
- * in removing (and thus pushing) it.
+ * FR-2.2 promotion: atomically move each Redis reference and only
+ * advance a still-delayed database row, avoiding active-state regression.
  */
 export async function promoteDueDelayedJobs(limit = 100) {
   const now = Date.now();
   const dueIds = await redis.zrangebyscore(DELAYED_KEY, 0, now, 'LIMIT', 0, limit);
   let promoted = 0;
   for (const id of dueIds) {
-    const removed = await redis.zrem(DELAYED_KEY, id);
-    if (!removed) continue; // another promoter beat us to it
-    const raw = await redis.hget(JOB_DATA_KEY, id);
-    if (!raw) continue;
-    const envelope = JSON.parse(raw);
-    await redis.lpush(queueKey(envelope.priority), id);
-    await pool.query(`UPDATE jobs SET status = 'queued' WHERE id = $1`, [id]);
+    const moved = await redis.eval(
+      `local raw = redis.call('HGET', KEYS[2], ARGV[1])
+       if not raw then return 0 end
+       local removed = redis.call('ZREM', KEYS[1], ARGV[1])
+       if removed == 0 then return 0 end
+       local envelope = cjson.decode(raw)
+       redis.call('LPUSH', ARGV[2] .. envelope.priority, ARGV[1])
+       return 1`,
+      2, DELAYED_KEY, JOB_DATA_KEY, id, 'queue:'
+    );
+    if (!moved) continue;
+    const changed = await pool.query(
+      `UPDATE jobs SET status = 'queued' WHERE id = $1 AND status = 'delayed'`, [id]
+    );
+    if (changed.rowCount === 0) continue;
     await logEvent(id, 'queued', 'Delayed job promoted to active queue');
     await publishEvent({ jobId: id, status: 'queued', message: 'Delayed job promoted' });
     promoted += 1;
   }
   return promoted;
+}
+
+/** Restore queued/delayed Redis state after a process dies between Postgres and Redis writes. */
+export async function reconcileLiveJobs() {
+  const { rows } = await pool.query(
+    `SELECT * FROM jobs
+     WHERE status IN ('queued','delayed') AND updated_at < now() - interval '10 seconds'
+     ORDER BY updated_at ASC`
+  );
+  const workers = await redis.smembers(WORKERS_SET_KEY);
+  let repaired = 0;
+  for (const job of rows) {
+    const current = await pool.query(
+      'SELECT status, updated_at FROM jobs WHERE id = $1', [job.id]
+    );
+    if (current.rows[0]?.status !== job.status || new Date(current.rows[0].updated_at).getTime() !== new Date(job.updated_at).getTime()) {
+      continue;
+    }
+    const envelope = JSON.stringify(toEnvelope(job));
+    let result;
+    if (job.status === 'queued') {
+      const queueKeys = ['high', 'normal', 'low'].map(queueKey);
+      const workerKeys = workers.map(processingKey);
+      const keys = [...queueKeys, ...workerKeys];
+      result = await redis.eval(
+        `redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
+         for i = 2, #KEYS do
+           if redis.call('LPOS', KEYS[i], ARGV[1]) then return 0 end
+         end
+         local queue = KEYS[2]
+         if ARGV[3] == 'normal' then queue = KEYS[3]
+         elseif ARGV[3] == 'low' then queue = KEYS[4] end
+         redis.call('LPUSH', queue, ARGV[1])
+         return 1`,
+        1 + keys.length, JOB_DATA_KEY, ...keys, job.id, envelope, job.priority
+      );
+    } else {
+      result = await redis.eval(
+        `redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
+         if redis.call('ZSCORE', KEYS[2], ARGV[1]) then return 0 end
+         local score = ARGV[3]
+         if not score then score = tostring(redis.call('TIME')[1] * 1000) end
+         redis.call('ZADD', KEYS[2], score, ARGV[1])
+         return 1`,
+        2, JOB_DATA_KEY, DELAYED_KEY, job.id, envelope,
+        job.scheduled_for ? new Date(job.scheduled_for).getTime() : Date.now()
+      );
+    }
+    repaired += Number(result || 0);
+  }
+  return repaired;
 }
 
 /** FR-6.4 / GET /queues/stats support. */
