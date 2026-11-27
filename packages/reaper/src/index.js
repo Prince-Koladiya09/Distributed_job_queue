@@ -70,15 +70,24 @@ async function reapWorker(workerId) {
 }
 
 async function requeueOrphan(workerId, jobId, age) {
-  const removed = await redis.lrem(processingKey(workerId), 0, jobId);
-  if (!removed) return; // job finished/was reaped concurrently between LRANGE and here
-
-  await redis.hdel(HEARTBEATS_KEY, jobId);
-
+  const currentHeartbeat = await redis.hget(HEARTBEATS_KEY, jobId);
+  if (currentHeartbeat && Date.now() - Number(currentHeartbeat) < config.orphanTimeoutMs) return;
   const raw = await redis.hget(JOB_DATA_KEY, jobId);
   const { rows } = await pool.query('SELECT * FROM jobs WHERE id = $1', [jobId]);
   const job = rows[0];
+  // A worker can finish after LRANGE but before this check. Never resurrect
+  // a completed job; just clean up stale processing metadata.
+  if (job && job.status !== 'active') {
+    await redis.lrem(processingKey(workerId), 0, jobId);
+    await redis.hdel(HEARTBEATS_KEY, jobId);
+    if (['completed', 'dead', 'failed', 'cancelled'].includes(job.status)) {
+      await redis.hdel(JOB_DATA_KEY, jobId);
+    }
+    return;
+  }
   if (!job) {
+    await redis.lrem(processingKey(workerId), 0, jobId);
+    await redis.hdel(HEARTBEATS_KEY, jobId);
     logger.warn({ jobId, workerId }, 'Orphaned job had no Postgres record; dropping');
     return;
   }
@@ -95,27 +104,49 @@ async function requeueOrphan(workerId, jobId, age) {
       baseMs: config.backoffBaseMs,
       maxDelayMs: config.backoffMaxMs,
     });
-    await pool.query(
+    const result = await pool.query(
       `UPDATE jobs SET status = 'delayed', attempt = $2, error = $3, worker_id = NULL,
                         scheduled_for = now() + ($4 || ' milliseconds')::interval
-       WHERE id = $1`,
+       WHERE id = $1 AND status = 'active'`,
       [jobId, nextAttempt, message, String(delayMs)]
+    );
+    if (result.rowCount === 0) {
+      await redis.lrem(processingKey(workerId), 0, jobId);
+      await redis.hdel(HEARTBEATS_KEY, jobId);
+      return;
+    }
+    const updatedEnvelope = { ...envelope, attempt: nextAttempt };
+    await redis.eval(
+      `redis.call('LREM', KEYS[1], 0, ARGV[1])
+       redis.call('HDEL', KEYS[2], ARGV[1])
+       redis.call('HSET', KEYS[3], ARGV[1], ARGV[2])
+       redis.call('ZADD', KEYS[4], ARGV[3], ARGV[1])
+       return 1`,
+      4, processingKey(workerId), HEARTBEATS_KEY, JOB_DATA_KEY, DELAYED_KEY,
+      jobId, JSON.stringify(updatedEnvelope), Date.now() + delayMs
     );
     await logEvent(jobId, 'delayed', `${message} Retry ${nextAttempt}/${envelope.maxRetries} in ${delayMs}ms.`);
     await publish({ jobId, status: 'delayed', message: `${message} Requeued (attempt ${nextAttempt}).` });
-
-    const updatedEnvelope = { ...envelope, attempt: nextAttempt };
-    await redis.hset(JOB_DATA_KEY, jobId, JSON.stringify(updatedEnvelope));
-    await redis.zadd(DELAYED_KEY, Date.now() + delayMs, jobId);
     logger.info({ jobId, workerId, nextAttempt, delayMs }, 'Orphaned job requeued with backoff');
   } else {
-    await pool.query(
-      `UPDATE jobs SET status = 'dead', attempt = $2, error = $3, worker_id = NULL WHERE id = $1`,
+    const result = await pool.query(
+      `UPDATE jobs SET status = 'dead', attempt = $2, error = $3, worker_id = NULL WHERE id = $1 AND status = 'active'`,
       [jobId, nextAttempt, message]
+    );
+    if (result.rowCount === 0) {
+      await redis.lrem(processingKey(workerId), 0, jobId);
+      await redis.hdel(HEARTBEATS_KEY, jobId);
+      return;
+    }
+    await redis.eval(
+      `redis.call('LREM', KEYS[1], 0, ARGV[1])
+       redis.call('HDEL', KEYS[2], ARGV[1])
+       redis.call('HDEL', KEYS[3], ARGV[1])
+       return 1`,
+      3, processingKey(workerId), HEARTBEATS_KEY, JOB_DATA_KEY, jobId
     );
     await logEvent(jobId, 'dead', `${message} Retries exhausted -- moved to DLQ.`);
     await publish({ jobId, status: 'dead', message: 'Moved to dead-letter queue after crash + retry exhaustion' });
-    await redis.hdel(JOB_DATA_KEY, jobId);
     logger.warn({ jobId, workerId }, 'Orphaned job exhausted retries; moved to DLQ');
   }
 }
