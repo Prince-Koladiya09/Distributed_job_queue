@@ -2,7 +2,7 @@
  * FR-7.1: On SIGTERM, workers shall stop claiming new jobs and finish
  * in-flight jobs within a configurable grace period before exiting.
  */
-export function createShutdownController({ gracePeriodMs, logger, inFlight }) {
+export function createShutdownController({ gracePeriodMs, logger, inFlight, onGraceExpired = () => process.exit(1) }) {
   let draining = false;
 
   function isDraining() {
@@ -25,6 +25,7 @@ export function createShutdownController({ gracePeriodMs, logger, inFlight }) {
         `Grace period (${gracePeriodMs}ms) elapsed with jobs still in-flight; exiting anyway. ` +
           'These jobs remain in their processing list and will be recovered by the reaper.'
       );
+      onGraceExpired();
     } else {
       logger.info('All in-flight jobs finished cleanly.');
     }
