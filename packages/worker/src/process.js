@@ -27,10 +27,15 @@ export async function processJob({ redis, pool, workerId, claimed, config, logge
   }, config.heartbeatIntervalMs);
 
   try {
-    await pool.query(
-      `UPDATE jobs SET status = 'active', worker_id = $2 WHERE id = $1`,
+    const activated = await pool.query(
+      `UPDATE jobs SET status = 'active', worker_id = $2 WHERE id = $1 AND status IN ('queued','delayed')`,
       [id, workerId]
     );
+    if (activated.rowCount === 0) {
+      await redis.hdel(JOB_DATA_KEY, id);
+      await releaseJob(redis, workerId, id);
+      return { outcome: 'not-queued' };
+    }
     await logEvent(pool, id, 'active', `Claimed by worker ${workerId}`);
     await publish(redis, { jobId: id, status: 'active', message: `Claimed by worker ${workerId}` });
 
@@ -40,10 +45,15 @@ export async function processJob({ redis, pool, workerId, claimed, config, logge
       config.defaultTimeoutMs
     );
 
-    await pool.query(
-      `UPDATE jobs SET status = 'completed', completed_at = now(), error = NULL WHERE id = $1`,
+    const completed = await pool.query(
+      `UPDATE jobs SET status = 'completed', completed_at = now(), error = NULL WHERE id = $1 AND status = 'active'`,
       [id]
     );
+    if (completed.rowCount === 0) {
+      await redis.hdel(JOB_DATA_KEY, id);
+      await releaseJob(redis, workerId, id);
+      return { outcome: 'state-changed' };
+    }
     await logEvent(pool, id, 'completed', 'Job completed successfully');
     await publish(redis, { jobId: id, status: 'completed', message: 'Job completed successfully' });
 
@@ -72,11 +82,15 @@ async function handleFailure({ redis, pool, workerId, claimed, config, logger, e
       maxDelayMs: config.backoffMaxMs,
     });
 
-    await pool.query(
+    const delayed = await pool.query(
       `UPDATE jobs SET status = 'delayed', attempt = $2, error = $3, scheduled_for = now() + ($4 || ' milliseconds')::interval
-       WHERE id = $1`,
+       WHERE id = $1 AND status = 'active'`,
       [id, nextAttempt, err.message, String(delayMs)]
     );
+    if (delayed.rowCount === 0) {
+      await releaseJob(redis, workerId, id);
+      return { outcome: 'state-changed' };
+    }
     await logEvent(pool, id, 'delayed', `Attempt ${nextAttempt} failed: ${err.message}. Retrying in ${delayMs}ms.`);
     await publish(redis, {
       jobId: id,
@@ -92,10 +106,14 @@ async function handleFailure({ redis, pool, workerId, claimed, config, logger, e
   }
 
   // FR-4.2: exhausted -> DLQ.
-  await pool.query(
-    `UPDATE jobs SET status = 'dead', attempt = $2, error = $3 WHERE id = $1`,
+  const dead = await pool.query(
+    `UPDATE jobs SET status = 'dead', attempt = $2, error = $3 WHERE id = $1 AND status = 'active'`,
     [id, nextAttempt, err.message]
   );
+  if (dead.rowCount === 0) {
+    await releaseJob(redis, workerId, id);
+    return { outcome: 'state-changed' };
+  }
   await logEvent(pool, id, 'dead', `Exhausted ${envelope.maxRetries} retries. Last error: ${err.message}`);
   await publish(redis, { jobId: id, status: 'dead', message: 'Moved to dead-letter queue (retries exhausted)' });
 
