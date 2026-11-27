@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../api.js';
 
-const STATUS_OPTIONS = ['', 'queued', 'delayed', 'active', 'completed', 'failed', 'dead'];
+const STATUS_OPTIONS = ['', 'queued', 'delayed', 'active', 'completed', 'failed', 'dead', 'cancelled'];
 
 export default function JobList({ onSelectJob, refreshToken }) {
   const [jobs, setJobs] = useState([]);

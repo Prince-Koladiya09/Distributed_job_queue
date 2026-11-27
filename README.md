@@ -40,9 +40,9 @@ monitoring.
 
 | Area | What it does | SRS |
 |---|---|---|
-| **Job submission** | `POST /jobs` with `type`, `payload`, `priority`, `delay`, `maxRetries`, `idempotencyKey`; malformed input rejected with `400` and a validation body; duplicate `idempotencyKey` within a TTL returns the existing job | FR-1 |
+| **Job submission** | `POST /jobs` with `type`, `payload`, `priority`, `delay`, `maxRetries`, `idempotencyKey`; malformed input rejected with `400` and a validation body; database uniqueness deduplicates each `idempotencyKey` per API key | FR-1 |
 | **Queuing** | 3 priority levels (`high`, `normal`, `low`); delayed jobs run no earlier than `now + delay`; job is persisted to PostgreSQL as `queued` **before** it is pushed to Redis | FR-2 |
-| **Processing** | Atomic claim via Redis `LMOVE` so no two workers ever run the same job; status transitions `queued → active → completed / failed`; per-job timeout (timed-out jobs are marked `failed` and retried) | FR-3 |
+| **Processing** | Atomic Redis-script claim records the initial heartbeat with the processing-list move; guarded status transitions prevent cancelled jobs from starting or completed jobs from being reaped; per-job timeout (timed-out jobs are marked `failed` and retried) | FR-3 |
 | **Retries & DLQ** | Exponential backoff `delay = base * 2^attempt` (capped at a max); after `maxRetries` the job becomes `dead` (DLQ); operators can re-queue via `POST /jobs/:id/retry` | FR-4 |
 | **Scheduling** | Cron-style recurring jobs; a scheduler process fires them once per interval, guarded by a Redis lock so multiple scheduler instances never double-fire | FR-5 |
 | **Monitoring** | `GET /jobs/:id`, `GET /jobs?status=&type=&page=`, live WebSocket events, dashboard with queue depth per priority, throughput, failure rate and DLQ count | FR-6 |
